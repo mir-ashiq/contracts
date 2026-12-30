@@ -88,6 +88,8 @@ pub enum RegistryError {
     Paused = 35,
     /// Caller is neither the owner nor the configured emergency admin.
     NotEmergencyAdmin = 36,
+    /// compact_storage product (project_ids.len() * tokens.len()) exceeds MAX_COMPACT_STORAGE_PAIRS.
+    CompactStorageLimitExceeded = 37,
     /// Batch score update request exceeds the configured maximum batch size (#31).
     BatchTooLarge = 37,
     /// Project is already certified with the target status.
@@ -131,6 +133,10 @@ pub enum RegistryError {
     MultisigEnabledUseApprovedVariant = 51,
     /// Project has outstanding collateral that must be released first (#766).
     ProjectHasCollateral = 52,
+    /// execute_timelock was called with an op_type value that has no registered
+    /// handler (issue #1101). The operation is not executed and the caller is
+    /// informed so they can investigate the queued entry.
+    UnsupportedTimelockOperation = 57,
 }
 
 /// Certification state for a green project (#130).
@@ -144,13 +150,17 @@ pub enum CertificationStatus {
     Revoked = 3,
 }
 
-/// Lifecycle status of a project (#27).
+/// Lifecycle status of a project (#27, #896).
 ///
-/// `Pending` is set at creation and `Archived` via `archive_project`.
-/// `Active`, `Funded`, and `Completed` are set via `set_project_status`
-/// (admin/vault-callable) — this contract does not transition into them on
-/// its own; a cross-contract call from the vault on real funding events is
-/// tracked separately (#329).
+/// Valid transitions enforced by `set_project_status`:
+///   Pending  → Active | Cancelled
+///   Active   → Funded | Cancelled
+///   Funded   → Completed
+///
+/// `Funded` is also set automatically when cumulative vault investment
+/// reaches the project target. `Completed` is set automatically when
+/// `settle_project` runs. `Archived` is set via `archive_project` only.
+/// Any other (from, to) pair is rejected with `InvalidStatusTransition`.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 #[repr(u32)]
@@ -160,6 +170,9 @@ pub enum ProjectStatus {
     Funded = 2,
     Completed = 3,
     Archived = 4,
+    /// Terminal cancellation state. Set via `set_project_status` from
+    /// `Pending` or `Active` only. Immutable once set.
+    Cancelled = 5,
 }
 
 #[contracttype]
@@ -309,15 +322,6 @@ pub enum DataKey {
     AcceptedCollateral(Address),
 }
 
-/// Consolidated operational status for monitoring/health-check integrations (#77).
-///
-/// Bundles the getters an off-chain monitor would otherwise have to poll
-/// individually into a single call.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct HealthStatus {
-    pub state_version: u32,
-    pub is_paused: bool,
-    pub total_projects: u32,
-    pub has_emergency_admin: bool,
-}
+/// Re-exported from the shared `multisig` crate (#905).
+/// Both contracts surface the same type so monitoring tools need only one definition.
+pub use multisig::HealthStatus;

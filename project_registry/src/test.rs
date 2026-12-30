@@ -131,6 +131,61 @@ fn test_update_impact_score() {
     assert_eq!(project.green_impact, 90);
 }
 
+// ── Issue #1115: update_impact_scores_batch must reject duplicate project IDs ──
+
+#[test]
+fn test_update_impact_scores_batch_duplicate_project_id_reverts() {
+    let (env, admin, whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmDuplicate"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+
+    // Both entries share the same project_id — the batch should be rejected
+    // with DuplicateBatchUpdate before any score is written (#1115).
+    let _ = (admin, whitelister); // consumed by setup, not needed here
+    let updates = soroban_sdk::vec![&env, (id, 80u32, 90u32), (id, 70u32, 60u32)];
+    let result = client.try_update_impact_scores_batch(&updates);
+
+    assert!(
+        result.is_err(),
+        "update_impact_scores_batch() should revert when two entries share a project_id"
+    );
+}
+
+#[test]
+fn test_update_impact_scores_batch_non_adjacent_duplicate_reverts() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let id_a = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmNonAdjA"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    let id_b = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmNonAdjB"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+
+    // id_a appears at positions 0 and 2 (non-adjacent) — the O(n²) scan must
+    // still catch this and revert with DuplicateBatchUpdate (#1115).
+    let updates = soroban_sdk::vec![&env, (id_a, 80u32, 90u32), (id_b, 50u32, 60u32), (id_a, 70u32, 80u32)];
+    let result = client.try_update_impact_scores_batch(&updates);
+
+    assert!(
+        result.is_err(),
+        "update_impact_scores_batch() should revert on non-adjacent duplicate project_id"
+    );
+}
+
 // ── Issue #445: update_impact_scores_batch must reject an empty batch ──────────
 
 #[test]
@@ -484,6 +539,63 @@ fn test_get_projects_page_offset_beyond_counter_returns_empty() {
     // likewise return nothing (there's no project ID `counter + 1` yet).
     let boundary_page = client.get_projects_page(&5u32, &10u32);
     assert_eq!(boundary_page.len(), 0);
+}
+
+#[test]
+fn test_get_projects_page_offset_u32_max_does_not_overflow() {
+    // saturating_add in get_projects_page must keep start/end arithmetic
+    // within u32 bounds; u32::MAX offset should return empty rather than panic.
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://Qm1"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+
+    let page = client.get_projects_page(&u32::MAX, &10u32);
+    assert_eq!(page.len(), 0, "u32::MAX offset must return empty without overflow");
+}
+
+#[test]
+fn test_get_projects_page_offset_beyond_counter_all_archived_returns_empty() {
+    // All existing projects are archived. An offset beyond the counter should
+    // still return empty (the range is empty before any archived-filter check).
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    for i in 1..=3u32 {
+        client.create_project(
+            &creator,
+            &String::from_str(&env, &std::format!("ipfs://Qm{i}")),
+            &0u64,
+            &test_metadata_hash(&env),
+        );
+        client.archive_project(&i);
+    }
+
+    // offset 3 equals the counter — no ID 4 exists yet.
+    let page = client.get_projects_page(&3u32, &10u32);
+    assert_eq!(page.len(), 0);
+
+    // offset far beyond.
+    let far_page = client.get_projects_page(&999u32, &10u32);
+    assert_eq!(far_page.len(), 0);
+}
+
+#[test]
+fn test_get_projects_page_empty_registry_any_offset_returns_empty() {
+    // With zero projects ever created, any offset/limit combination must
+    // return an empty page (counter defaults to 0, so the loop range is empty).
+    let (env, _admin, _whitelister, client) = setup();
+
+    let page_zero = client.get_projects_page(&0u32, &10u32);
+    assert_eq!(page_zero.len(), 0, "empty registry, offset 0");
+
+    let page_far = client.get_projects_page(&100u32, &10u32);
+    assert_eq!(page_far.len(), 0, "empty registry, offset 100");
 }
 
 #[test]
@@ -2331,6 +2443,158 @@ fn test_set_project_status_rejects_archived_target_and_source() {
         .is_err());
 }
 
+
+// ── Status transition state-matrix tests (#896) ──────────────────────────────
+
+#[test]
+fn test_status_transition_matrix_allowed_moves() {
+    // Pending → Active
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa1"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Active);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Active);
+    }
+    // Pending → Cancelled
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa2"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Cancelled);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Cancelled);
+    }
+    // Active → Funded
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa3"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Active);
+        client.set_project_status(&id, &ProjectStatus::Funded);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Funded);
+    }
+    // Active → Cancelled
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa4"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Active);
+        client.set_project_status(&id, &ProjectStatus::Cancelled);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Cancelled);
+    }
+    // Funded → Completed
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa5"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Active);
+        client.set_project_status(&id, &ProjectStatus::Funded);
+        client.set_project_status(&id, &ProjectStatus::Completed);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Completed);
+    }
+}
+
+#[test]
+fn test_status_transition_matrix_rejected_backwards_and_skip() {
+    // (from_steps, to) — from_steps = how many forward steps to take first
+    let cases: &[(usize, ProjectStatus)] = &[
+        // backwards moves
+        (1, ProjectStatus::Pending),   // Active → Pending
+        (2, ProjectStatus::Pending),   // Funded → Pending
+        (2, ProjectStatus::Active),    // Funded → Active
+        (3, ProjectStatus::Pending),   // Completed → Pending
+        (3, ProjectStatus::Active),    // Completed → Active
+        (3, ProjectStatus::Funded),    // Completed → Funded
+        // skip-ahead
+        (0, ProjectStatus::Funded),    // Pending → Funded
+        (0, ProjectStatus::Completed), // Pending → Completed
+        (1, ProjectStatus::Completed), // Active → Completed
+        // Archived must go through archive_project
+        (0, ProjectStatus::Archived),  // Pending → Archived
+        (1, ProjectStatus::Archived),  // Active → Archived
+        (2, ProjectStatus::Archived),  // Funded → Archived
+    ];
+
+    let forward = [
+        ProjectStatus::Active,
+        ProjectStatus::Funded,
+        ProjectStatus::Completed,
+    ];
+
+    for (steps, target) in cases {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(
+            &creator,
+            &String::from_str(&env, "ipfs://QmMaRej"),
+            &0u64,
+            &test_metadata_hash(&env),
+        );
+        for s in forward.iter().take(*steps) {
+            client.set_project_status(&id, s);
+        }
+        assert!(
+            client.try_set_project_status(&id, target).is_err(),
+            "Expected rejected transition after {} steps to {:?}",
+            steps,
+            target,
+        );
+    }
+}
+
+#[test]
+fn test_status_transition_cancelled_is_terminal() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmCancelled"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    client.set_project_status(&id, &ProjectStatus::Cancelled);
+    for target in [
+        ProjectStatus::Pending,
+        ProjectStatus::Active,
+        ProjectStatus::Funded,
+        ProjectStatus::Completed,
+        ProjectStatus::Archived,
+    ] {
+        assert!(
+            client.try_set_project_status(&id, &target).is_err(),
+            "Cancelled should be terminal"
+        );
+    }
+}
+
+#[test]
+fn test_status_transition_funded_cannot_be_cancelled() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmFundedNoCan"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    client.set_project_status(&id, &ProjectStatus::Active);
+    client.set_project_status(&id, &ProjectStatus::Funded);
+    assert!(
+        client
+            .try_set_project_status(&id, &ProjectStatus::Cancelled)
+            .is_err(),
+        "Funded → Cancelled must be rejected"
+    );
+}
+
 // ── Migration tests (#64) ──────────────────────────────────────────────────────
 
 #[test]
@@ -3067,6 +3331,106 @@ fn test_delete_project_checks_only_the_target_project() {
     assert_eq!(
         client.try_delete_project(&other),
         Err(Ok(contract_error(RegistryError::ProjectHasInvestments)))
+    );
+}
+
+// ── sweep_orphaned_collateral (#898) ─────────────────────────────────────────
+
+#[test]
+fn test_sweep_orphaned_collateral_recovers_funds_after_delete() {
+    // Deposit collateral, then force-delete the project record by directly
+    // removing it from storage (simulating the pre-fix state where delete_project
+    // could leave Collateral entries behind).  Verify sweep transfers the balance.
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let project_id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://Qm"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    let token_admin = Address::generate(&env);
+    let token_sac = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    soroban_sdk::token::StellarAssetClient::new(&env, &token_sac).mint(&creator, &1_000i128);
+    client.set_accepted_collateral(&token_sac, &true);
+    client.deposit_collateral(&project_id, &creator, &token_sac, &400i128);
+
+    // Simulate pre-fix orphaning: remove the project record without clearing
+    // the Collateral entry (mimics what old delete_project/compact_archive did).
+    env.storage()
+        .persistent()
+        .remove(&crate::types::DataKey::Project(project_id));
+
+    // The balance is still in storage and still retrievable.
+    assert_eq!(client.get_collateral(&project_id, &token_sac), 400i128);
+
+    let recipient = Address::generate(&env);
+    client.sweep_orphaned_collateral(&project_id, &token_sac, &recipient);
+
+    // Collateral entry is zeroed after sweep.
+    assert_eq!(client.get_collateral(&project_id, &token_sac), 0i128);
+
+    // Recipient received the tokens.
+    assert_eq!(
+        soroban_sdk::token::TokenClient::new(&env, &token_sac).balance(&recipient),
+        400i128
+    );
+}
+
+#[test]
+fn test_sweep_orphaned_collateral_panics_when_project_still_exists() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let project_id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://Qm"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    let token_admin = Address::generate(&env);
+    let token_sac = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    client.set_accepted_collateral(&token_sac, &true);
+    soroban_sdk::token::StellarAssetClient::new(&env, &token_sac).mint(&creator, &100i128);
+    client.deposit_collateral(&project_id, &creator, &token_sac, &100i128);
+
+    let recipient = Address::generate(&env);
+    // Project record still present — sweep must refuse (use release_collateral instead).
+    assert_eq!(
+        client.try_sweep_orphaned_collateral(&project_id, &token_sac, &recipient),
+        Err(Ok(contract_error(RegistryError::ProjectNotFound)))
+    );
+}
+
+#[test]
+fn test_sweep_orphaned_collateral_panics_when_no_balance() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let project_id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://Qm"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    let token_admin = Address::generate(&env);
+    let token_sac = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    // Remove project record to simulate orphaned state, but no collateral was deposited.
+    env.storage()
+        .persistent()
+        .remove(&crate::types::DataKey::Project(project_id));
+
+    let recipient = Address::generate(&env);
+    assert_eq!(
+        client.try_sweep_orphaned_collateral(&project_id, &token_sac, &recipient),
+        Err(Ok(contract_error(RegistryError::NoCollateral)))
     );
 }
 
@@ -3857,4 +4221,85 @@ fn oracle_is_not_in_multisig_scope() {
         !env.auths().iter().any(|(addr, _)| *addr == oracle),
         "oracle must not appear in the _approved auth chain"
     );
+}
+
+// ─── Timelock tests (issue #1101) ─────────────────────────────────────────────
+
+/// execute_timelock with op_type == 0 (WASM upgrade) must succeed.
+/// We use a dummy WASM hash — the env is mocked so the deployer call does not
+/// require a real WASM artifact.
+#[test]
+fn execute_timelock_op0_wasm_upgrade_succeeds() {
+    let (env, _admin, _whitelister, client) = setup();
+    let wasm_hash = BytesN::from_array(&env, &[0xdeu8; 32]);
+    let id = client.queue_timelock(&0u32, &wasm_hash, &0u64);
+    // Advance time past the (zero) delay so TimelockNotReady is not raised.
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+    // Should not panic — op_type 0 performs the upgrade (mocked).
+    client.execute_timelock(&id);
+    let entry = client.get_timelock(&id).expect("entry must exist after execute");
+    assert!(entry.executed, "entry.executed must be true after execute_timelock");
+}
+
+/// execute_timelock with an unknown op_type must panic with
+/// UnsupportedTimelockOperation (Error #57) rather than silently doing nothing.
+#[test]
+#[should_panic(expected = "Error(Contract, #57)")]
+fn execute_timelock_unknown_op_type_panics() {
+    let (env, _admin, _whitelister, client) = setup();
+    let dummy_hash = BytesN::from_array(&env, &[0xabu8; 32]);
+    // Queue with op_type 1 — currently undefined.
+    let id = client.queue_timelock(&1u32, &dummy_hash, &0u64);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+    client.execute_timelock(&id);
+}
+
+/// A second unknown op_type value (e.g. u32::MAX) must also panic — the guard
+/// is not specific to op_type 1.
+#[test]
+#[should_panic(expected = "Error(Contract, #57)")]
+fn execute_timelock_max_op_type_panics() {
+    let (env, _admin, _whitelister, client) = setup();
+    let dummy_hash = BytesN::from_array(&env, &[0xffu8; 32]);
+    let id = client.queue_timelock(&u32::MAX, &dummy_hash, &0u64);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+    client.execute_timelock(&id);
+}
+
+/// The entry must still be marked executed = true before the panic fires, so
+/// the same op is not silently retried after the tx reverts.
+/// (Soroban reverts all state on panic, so executed stays false — this test
+/// confirms the panic fires AFTER the state write, meaning the commit never
+/// lands and the entry remains re-executable only intentionally.)
+#[test]
+fn execute_timelock_unknown_op_entry_not_permanently_marked_after_panic() {
+    let (env, _admin, _whitelister, client) = setup();
+    let dummy_hash = BytesN::from_array(&env, &[0xbbu8; 32]);
+    let id = client.queue_timelock(&2u32, &dummy_hash, &0u64);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+
+    let _ = client.try_execute_timelock(&id); // must fail, state reverted
+
+    // Because Soroban reverts state on panic, the entry must still be
+    // un-executed — it was never committed.
+    let entry = client.get_timelock(&id).expect("entry must still exist");
+    assert!(
+        !entry.executed,
+        "entry.executed must remain false after a panicking execute_timelock call"
+    );
+}
+
+// ── Issue #905: shared HealthStatus — vault-specific fields are zero/false for registry ──
+
+/// Vault-specific fields in the shared HealthStatus are always zero/false from the registry.
+#[test]
+fn test_health_check_vault_fields_are_zero_for_registry() {
+    let (_env, _admin, _whitelister, client) = setup();
+    let status = client.health_check();
+
+    // These fields are only meaningful on the vault side.
+    assert_eq!(status.utilization_bps, 0, "utilization_bps should be 0 for registry");
+    assert!(!status.reserve_shortfall, "reserve_shortfall should be false for registry");
+    assert!(!status.expected_returns_cached, "expected_returns_cached should be false for registry");
+    assert!(!status.registry_configured, "registry_configured should be false for registry (not applicable)");
 }

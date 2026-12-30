@@ -45,6 +45,11 @@ const MAX_DISCOUNT_BPS: u32 = 500;
 /// Upper bound for credit-quality and green-impact score inputs (#386).
 const MAX_SCORE: u32 = 100;
 const MAX_MULTISIG_SIGNERS: u32 = 10;
+/// Maximum allowed Cartesian-product size for `compact_storage`.
+/// The function loops over every (project_id, token) pair, so the work is
+/// O(project_ids.len() * tokens.len()).  This constant caps that product to
+/// keep CPU and ledger-read budgets predictable.
+const MAX_COMPACT_STORAGE_PAIRS: u64 = 20;
 const MAX_SCORE_HISTORY: u32 = 50;
 
 /// Maximum number of (project_id, score) pairs in a single batch update call (#31).
@@ -304,24 +309,29 @@ impl ProjectRegistry {
         require_current_state(&env);
         let mut project: ProjectData = storage::read_project(&env, project_id)
             .unwrap_or_else(|| panic_with_error!(&env, RegistryError::ProjectNotFound));
-        if project.status == types::ProjectStatus::Archived
-            || status == types::ProjectStatus::Archived
+        // Archived is managed exclusively by archive_project; Cancelled is terminal.
+        if matches!(
+            project.status,
+            types::ProjectStatus::Archived | types::ProjectStatus::Cancelled
+        ) || status == types::ProjectStatus::Archived
         {
             panic_with_error!(&env, RegistryError::InvalidStatusTransition);
         }
         if project.status == status {
             panic_with_error!(&env, RegistryError::ProjectStatusUnchanged);
         }
-        // Validate lifecycle transitions: Pending → Active → Funded → Completed (#767).
-        // Any other move is rejected.
+        // Explicit transition table (#896):
+        //   Pending  → Active | Cancelled
+        //   Active   → Funded | Cancelled
+        //   Funded   → Completed
+        // Every other (from, to) pair is rejected.
         let valid = matches!(
             (&project.status, &status),
             (types::ProjectStatus::Pending, types::ProjectStatus::Active)
+                | (types::ProjectStatus::Pending, types::ProjectStatus::Cancelled)
                 | (types::ProjectStatus::Active, types::ProjectStatus::Funded)
-                | (
-                    types::ProjectStatus::Funded,
-                    types::ProjectStatus::Completed
-                )
+                | (types::ProjectStatus::Active, types::ProjectStatus::Cancelled)
+                | (types::ProjectStatus::Funded, types::ProjectStatus::Completed)
         );
         if !valid {
             panic_with_error!(&env, RegistryError::InvalidStatusTransition);
@@ -489,8 +499,13 @@ impl ProjectRegistry {
         HealthStatus {
             state_version: read_state_version(&env),
             is_paused,
-            total_projects,
             has_emergency_admin,
+            total_projects,
+            // Vault-specific fields — not applicable to the registry.
+            utilization_bps: 0,
+            reserve_shortfall: false,
+            expected_returns_cached: false,
+            registry_configured: false,
         }
     }
 
@@ -660,6 +675,10 @@ impl ProjectRegistry {
     /// archived in between: paging through `offset = 0, limit, 2*limit, ...`
     /// visits every non-archived project exactly once, in the same order
     /// `get_all_projects` would return them.
+    ///
+    /// An offset that equals or exceeds the project counter returns an empty
+    /// vector. `u32::MAX` is safe: internal arithmetic uses `saturating_add`
+    /// to avoid overflow (#1113).
     pub fn get_projects_page(env: Env, offset: u32, limit: u32) -> Vec<(u32, ProjectData)> {
         require_current_state(&env);
         const MAX_PAGE_SIZE: u32 = 50;
@@ -960,12 +979,13 @@ impl ProjectRegistry {
         if accepted {
             env.storage()
                 .persistent()
-                .set(&DataKey::AcceptedCollateral(token), &true);
+                .set(&DataKey::AcceptedCollateral(token.clone()), &true);
         } else {
             env.storage()
                 .persistent()
-                .remove(&DataKey::AcceptedCollateral(token));
+                .remove(&DataKey::AcceptedCollateral(token.clone()));
         }
+        events::accepted_collateral_set(&env, &token, accepted);
     }
 
     /// Return true when `token` may be used for new collateral deposits (#603).
@@ -1041,6 +1061,47 @@ impl ProjectRegistry {
     ) {
         require_admin_approval(&env, approvals);
         liquidate_collateral_internal(env, project_id, token, recipient);
+    }
+
+    /// Recover collateral that was orphaned when a project record was deleted
+    /// while a `Collateral(project_id, token)` storage entry still existed (#898).
+    ///
+    /// This path is intentionally separate from `liquidate_collateral` because
+    /// the project record is gone — normal preconditions (maturity date, vault
+    /// recipient restriction) cannot be evaluated.  The function therefore
+    /// requires explicit owner authorisation and accepts any `recipient`.
+    ///
+    /// Panics with `NoCollateral` if the entry is absent or zero.
+    #[only_owner]
+    pub fn sweep_orphaned_collateral(
+        env: Env,
+        project_id: u32,
+        token: Address,
+        recipient: Address,
+    ) {
+        require_not_paused(&env);
+        require_current_state(&env);
+        // The project record must be absent — if it still exists, use
+        // release_collateral or liquidate_collateral instead.
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Project(project_id))
+        {
+            panic_with_error!(&env, RegistryError::ProjectNotFound);
+        }
+        let key = DataKey::Collateral(project_id, token.clone());
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if balance <= 0 {
+            panic_with_error!(&env, RegistryError::NoCollateral);
+        }
+        env.storage().persistent().remove(&key);
+        TokenClient::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &recipient,
+            &balance,
+        );
+        events::orphaned_collateral_swept(&env, project_id, &token, &recipient, balance);
     }
 
     #[only_owner]
@@ -1209,6 +1270,10 @@ impl ProjectRegistry {
 
         if entry.op_type == 0 {
             env.deployer().update_current_contract_wasm(entry.target);
+        } else {
+            // Unknown op_type: panic so the caller knows the operation was
+            // not performed and can investigate the queued entry (#1101).
+            panic_with_error!(&env, RegistryError::UnsupportedTimelockOperation);
         }
     }
 
@@ -1367,6 +1432,10 @@ impl ProjectRegistry {
     #[only_owner]
     pub fn compact_storage(env: Env, project_ids: Vec<u32>, tokens: Vec<Address>) -> u32 {
         require_current_state(&env);
+        let pair_count = (project_ids.len() as u64)
+            .saturating_mul(tokens.len() as u64);
+        if pair_count > MAX_COMPACT_STORAGE_PAIRS {
+            panic_with_error!(&env, RegistryError::CompactStorageLimitExceeded);
         if project_ids.len() > MAX_COMPACT_STORAGE_SIZE || tokens.len() > MAX_COMPACT_STORAGE_SIZE {
             panic_with_error!(&env, RegistryError::CompactStorageTooLarge);
         }

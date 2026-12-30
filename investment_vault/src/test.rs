@@ -3511,6 +3511,67 @@ fn test_claim_settles_queued_withdrawal_then_second_claim_is_noop() {
     assert_eq!(usdc_client.balance(&investor), balance_after_first);
 }
 
+// ── Issue #1098: claim() must not underflow QueuedLiabilities ────────────────
+
+#[test]
+fn test_claim_returns_liabilities_underflow_error_on_corrupt_storage() {
+    // Simulate storage corruption: QueuedLiabilities is set to 0 while a
+    // non-zero queue entry exists.  Before the fix this would have caused an
+    // arithmetic underflow and an opaque panic; after the fix claim() must
+    // return VaultError::LiabilitiesUnderflow instead.
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    let creator = Address::generate(&s.env);
+
+    mint_usdc(&s.env, &s.usdc_sac, &investor, 1_000_0000000i128);
+    let shares = s
+        .vault_client
+        .deposit(&investor, &1_000_0000000i128, &0i128, &u64::MAX);
+
+    // Push utilisation above 50% to force the withdrawal into the queue.
+    let registry_client = registry_contract::Client::new(&s.env, &s.registry);
+    registry_client.set_whitelist(&creator, &true, &0u64);
+    let project_id = registry_client.create_project(
+        &creator,
+        &String::from_str(&s.env, "ipfs://QmUnderflow"),
+        &0u64,
+        &test_metadata_hash(&s.env),
+    );
+    s.vault_client.fund_project(&project_id, &600_0000000i128);
+
+    s.env.ledger().with_mut(|li| {
+        li.sequence_number += 1;
+        li.timestamp += MIN_LOCK_PERIOD + 1;
+    });
+    // Queue the withdrawal (shares burned; USDC owed stored in QueueEntry).
+    s.vault_client.withdraw(&investor, &shares, &0);
+
+    // Restore enough liquidity so claimable_liquidity >= usdc_owed, so claim()
+    // reaches the subtraction — the underflow guard fires before that.
+    let funder = Address::generate(&s.env);
+    mint_usdc(&s.env, &s.usdc_sac, &funder, 2_000_0000000i128);
+    s.vault_client
+        .deposit(&funder, &2_000_0000000i128, &0i128, &u64::MAX);
+
+    // Corrupt storage: zero out QueuedLiabilities directly, simulating an
+    // external edit or a previous bug that left the counter out of sync.
+    s.env.as_contract(&s.vault_address, || {
+        s.env
+            .storage()
+            .persistent()
+            .set(&crate::types::VaultKey::QueuedLiabilities, &0i128);
+    });
+
+    // claim() must surface LiabilitiesUnderflow rather than underflowing.
+    assert_eq!(
+        s.vault_client.try_claim(),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            VaultError::LiabilitiesUnderflow as u32
+        ))),
+        "claim() must return LiabilitiesUnderflow when QueuedLiabilities < usdc_owed"
+    );
+}
+
 // ── Issue #39: dynamic (volume-tiered) fee structure ─────────────────────────
 
 #[test]
@@ -4439,6 +4500,85 @@ fn test_bridge_burn_rejects_non_positive_amount() {
     s.vault_client.bridge_burn(&investor, &-1);
 }
 
+// ── Issue #1102: bridge_mint per-transaction cap ─────────────────────────────
+
+#[test]
+fn test_bridge_mint_within_cap_succeeds() {
+    let s = setup();
+    let bridge = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    s.vault_client.set_bridge(&bridge);
+    s.vault_client.set_max_bridge_mint_amount(&500_0000000i128);
+
+    s.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &bridge,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &s.vault_address,
+            fn_name: "bridge_mint",
+            args: (&recipient, &500_0000000i128).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    s.vault_client.bridge_mint(&recipient, &500_0000000i128);
+    assert_eq!(s.vault_client.balance(&recipient), 500_0000000i128);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #72)")]
+fn test_bridge_mint_rejects_amount_exceeding_cap() {
+    let s = setup();
+    let bridge = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    s.vault_client.set_bridge(&bridge);
+    s.vault_client.set_max_bridge_mint_amount(&100_0000000i128);
+
+    s.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &bridge,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &s.vault_address,
+            fn_name: "bridge_mint",
+            args: (&recipient, &101_0000000i128).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    s.vault_client.bridge_mint(&recipient, &101_0000000i128);
+}
+
+#[test]
+fn test_bridge_mint_cap_zero_means_uncapped() {
+    let s = setup();
+    let bridge = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    s.vault_client.set_bridge(&bridge);
+    // Explicitly set cap to 0 (no limit)
+    s.vault_client.set_max_bridge_mint_amount(&0i128);
+
+    let large_amount = 1_000_0000000i128;
+    s.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &bridge,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &s.vault_address,
+            fn_name: "bridge_mint",
+            args: (&recipient, &large_amount).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    s.vault_client.bridge_mint(&recipient, &large_amount);
+    assert_eq!(s.vault_client.balance(&recipient), large_amount);
+}
+
+#[test]
+fn test_max_bridge_mint_amount_getter_returns_zero_by_default() {
+    let s = setup();
+    assert_eq!(s.vault_client.max_bridge_mint_amount(), 0i128);
+}
+
 // ── complete_bridge_transfer — mock Wormhole core ──────────────────────────
 
 /// Minimal mock Wormhole core contract that returns a pre-configured
@@ -4988,6 +5128,112 @@ fn test_queued_withdrawal_liability_and_claim_keep_price_fair() {
     assert!((price_after - price_mid).abs() <= 1);
 }
 
+// ── Per-project investment cap tests (issue #321) ─────────────────────────────
+
+/// Helper: register a whitelisted project and return its id.
+fn create_whitelisted_project(s: &TestSetup, creator: &Address, uri: &str) -> u32 {
+    let registry_client = registry_contract::Client::new(&s.env, &s.registry);
+    registry_client.set_whitelist(creator, &true, &0u64);
+    registry_client.create_project(
+        creator,
+        &String::from_str(&s.env, uri),
+        &0u64,
+        &test_metadata_hash(&s.env),
+    )
+}
+
+#[test]
+fn test_fund_project_exactly_at_cap_succeeds() {
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    let creator = Address::generate(&s.env);
+
+    // Set a small cap so we don't need 5 M USDC in test.
+    let cap = 500_0000000i128; // 500 USDC
+    s.vault_client.set_max_investment_per_project(&cap);
+
+    // Deposit enough for the full cap (plus insurance premium buffer).
+    let deposit = 600_0000000i128;
+    mint_usdc(&s.env, &s.usdc_sac, &investor, deposit);
+    s.vault_client.deposit(&investor, &deposit, &0i128, &u64::MAX);
+
+    let project_id = create_whitelisted_project(&s, &creator, "ipfs://QmCapExact");
+
+    // investment_capacity starts at the full cap.
+    assert_eq!(s.vault_client.investment_capacity(&project_id), cap);
+
+    // Funding exactly at the cap must succeed.
+    s.vault_client.fund_project(&project_id, &cap);
+
+    // Remaining capacity is now 0.
+    assert_eq!(s.vault_client.investment_capacity(&project_id), 0);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #43)")]
+fn test_fund_project_one_stroop_over_cap_panics() {
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    let creator = Address::generate(&s.env);
+
+    let cap = 500_0000000i128;
+    s.vault_client.set_max_investment_per_project(&cap);
+
+    let deposit = 700_0000000i128;
+    mint_usdc(&s.env, &s.usdc_sac, &investor, deposit);
+    s.vault_client.deposit(&investor, &deposit, &0i128, &u64::MAX);
+
+    let project_id = create_whitelisted_project(&s, &creator, "ipfs://QmCapOver");
+
+    // One stroop over the cap must panic with InvestmentCapExceeded (#43).
+    s.vault_client.fund_project(&project_id, &(cap + 1));
+}
+
+#[test]
+fn test_investment_capacity_updates_incrementally() {
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    let creator = Address::generate(&s.env);
+
+    let cap = 300_0000000i128;
+    s.vault_client.set_max_investment_per_project(&cap);
+
+    let deposit = 400_0000000i128;
+    mint_usdc(&s.env, &s.usdc_sac, &investor, deposit);
+    s.vault_client.deposit(&investor, &deposit, &0i128, &u64::MAX);
+
+    let project_id = create_whitelisted_project(&s, &creator, "ipfs://QmCapIncremental");
+
+    let initial = s.vault_client.investment_capacity(&project_id);
+    assert_eq!(initial, cap);
+
+    // Fund half the cap.
+    let first = 100_0000000i128;
+    s.vault_client.fund_project(&project_id, &first);
+    assert_eq!(s.vault_client.investment_capacity(&project_id), cap - first);
+
+    // Fund the second half.
+    let second = 200_0000000i128;
+    s.vault_client.fund_project(&project_id, &second);
+    assert_eq!(s.vault_client.investment_capacity(&project_id), 0);
+}
+
+#[test]
+fn test_set_max_investment_per_project_zero_restores_default() {
+    let s = setup();
+    let creator = Address::generate(&s.env);
+
+    // Apply a small custom cap.
+    let custom_cap = 100_0000000i128;
+    s.vault_client.set_max_investment_per_project(&custom_cap);
+
+    let project_id = create_whitelisted_project(&s, &creator, "ipfs://QmCapRestore");
+    assert_eq!(s.vault_client.investment_capacity(&project_id), custom_cap);
+
+    // Passing 0 must restore the compile-time default (5 M USDC = 5_000_000 * 10_000_000).
+    s.vault_client.set_max_investment_per_project(&0i128);
+    let default_cap: i128 = 5_000_000 * 10_000_000;
+    assert_eq!(s.vault_client.investment_capacity(&project_id), default_cap);
 // ── #700: claim_insurance only pays booked losses on real projects ──────────
 
 #[test]
@@ -5482,4 +5728,236 @@ fn owner_can_supply_yield_from_their_own_usdc() {
     mint_usdc(&s.env, &s.usdc_sac, &s.admin, 10_0000000);
     s.vault_client.receive_yield(&s.admin, &10_0000000);
     assert!(s.vault_client.claimable_yield(&investor) > 0);
+}
+
+#[test]
+fn test_batch_fund_projects_at_max_size_succeeds() {
+    // Boundary: exactly MAX_BATCH_FUND_SIZE (20) entries must succeed.
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    // Deposit enough to cover 20 × 1_0000000 = 20_0000000 stroop
+    mint_usdc(&s.env, &s.usdc_sac, &investor, 500_0000000i128);
+    s.vault_client
+        .deposit(&investor, &500_0000000i128, &0i128, &u64::MAX);
+
+    let registry_client = registry_contract::Client::new(&s.env, &s.registry);
+    let mut fundings: soroban_sdk::Vec<(u32, i128)> = soroban_sdk::Vec::new(&s.env);
+    for _ in 0..20 {
+        let creator = Address::generate(&s.env);
+        registry_client.set_whitelist(&creator, &true, &0u64);
+        let id = registry_client.create_project(
+            &creator,
+            &String::from_str(&s.env, "ipfs://QmBatchBoundary"),
+            &0u64,
+            &test_metadata_hash(&s.env),
+        );
+        fundings.push_back((id, 1_0000000i128));
+    }
+
+    // 20 entries — must not panic
+    s.vault_client
+        .batch_fund_projects(&fundings, &soroban_sdk::Vec::new(&s.env));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #48)")]
+fn test_batch_fund_projects_over_max_size_panics() {
+    // Boundary: MAX_BATCH_FUND_SIZE + 1 (21) entries must panic with BatchTooLarge (#48).
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    mint_usdc(&s.env, &s.usdc_sac, &investor, 500_0000000i128);
+    s.vault_client
+        .deposit(&investor, &500_0000000i128, &0i128, &u64::MAX);
+
+    let registry_client = registry_contract::Client::new(&s.env, &s.registry);
+    let mut fundings: soroban_sdk::Vec<(u32, i128)> = soroban_sdk::Vec::new(&s.env);
+    for _ in 0..21 {
+        let creator = Address::generate(&s.env);
+        registry_client.set_whitelist(&creator, &true, &0u64);
+        let id = registry_client.create_project(
+            &creator,
+            &String::from_str(&s.env, "ipfs://QmBatchBoundaryOver"),
+            &0u64,
+            &test_metadata_hash(&s.env),
+        );
+        fundings.push_back((id, 1_0000000i128));
+    }
+
+    // 21 entries — must panic BatchTooLarge
+    s.vault_client
+        .batch_fund_projects(&fundings, &soroban_sdk::Vec::new(&s.env));
+}
+
+// ── #1092: settle_project must invalidate CachedExpectedReturns ──────────────
+
+#[test]
+fn test_get_expected_returns_recomputes_after_settle_project() {
+    // Arrange: fund a project, let time pass so expected returns > 0,
+    // prime the cache, then settle — the next call must reflect the impairment.
+    let s = setup();
+    s.env.ledger().with_mut(|l| l.timestamp = 1_000);
+
+    let investor = Address::generate(&s.env);
+    mint_usdc(&s.env, &s.usdc_sac, &investor, 1_000_0000000i128);
+    s.vault_client
+        .deposit(&investor, &1_000_0000000i128, &0i128, &u64::MAX);
+
+    // Create a project that becomes mature at timestamp 1_000 + 3_600
+    let (project_id, _owner) = create_maturing_project(&s, 1_000 + 3_600);
+
+    let registry = registry_contract::Client::new(&s.env, &s.registry);
+    registry.update_impact_score(&project_id, &80, &20);
+
+    s.vault_client.fund_project(&project_id, &100_0000000i128);
+
+    // Advance past maturity so returns accrue and settle_project is allowed.
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp = 1_000 + 3_600 + 86_400);
+
+    // Prime the cache: this call populates CachedExpectedReturns.
+    let cached_before = s.vault_client.get_expected_returns();
+    assert!(cached_before > 0, "expected returns must be > 0 before settle");
+
+    // Settle the project — impairment writes off the outstanding principal
+    // and must invalidate CachedExpectedReturns.
+    s.vault_client.settle_project(&project_id);
+
+    // The post-settle value must be freshly computed (not the stale cache).
+    // TotalInvestments is now 0 (impairment written off), so expected returns = 0.
+    let after_settle = s.vault_client.get_expected_returns();
+    assert_eq!(
+        after_settle, 0,
+        "expected returns must recompute to 0 after all projects are settled"
+    );
+}
+
+// ── #886: cap invariants ──────────────────────────────────────────────────────
+
+/// Compile-time and runtime assertions for the relationships documented in the
+/// `MAX_DEPOSIT` / `MAX_HBS_SUPPLY` / `MAX_INVESTMENT_PER_PROJECT` comment
+/// block in lib.rs (#886).
+///
+/// These tests are intentionally simple — their purpose is to make a future
+/// change to any one constant fail loudly if it violates the documented model.
+mod cap_invariants {
+    use super::*;
+
+    /// MAX_HBS_SUPPLY must remain strictly greater than MAX_DEPOSIT so that the
+    /// per-depositor cap is never the binding constraint on supply minting.
+    #[test]
+    fn max_hbs_supply_exceeds_max_deposit() {
+        assert!(
+            MAX_HBS_SUPPLY > MAX_DEPOSIT,
+            "MAX_HBS_SUPPLY ({MAX_HBS_SUPPLY}) must be > MAX_DEPOSIT ({MAX_DEPOSIT}); \
+             a single deposit would immediately hit the supply ceiling"
+        );
+    }
+
+    /// MAX_DEPOSIT multiplied by MAX_SCORE must not overflow i128.
+    /// Several vault paths multiply a USDC amount by a score value; this guards
+    /// the worst-case single-step product at the deposit ceiling.
+    #[test]
+    fn max_deposit_times_max_score_no_overflow() {
+        assert!(
+            MAX_DEPOSIT.checked_mul(MAX_SCORE as i128).is_some(),
+            "MAX_DEPOSIT ({MAX_DEPOSIT}) × MAX_SCORE ({MAX_SCORE}) overflows i128; \
+             either cap must be reduced to avoid arithmetic panics in score-weighted paths"
+        );
+    }
+
+    /// MAX_INVESTMENT_PER_PROJECT must be strictly less than MAX_DEPOSIT.
+    /// It is a diversification constraint (a single depositor cannot direct
+    /// the entire vault into one project), not a vault-capacity limit.
+    #[test]
+    fn max_investment_per_project_less_than_max_deposit() {
+        assert!(
+            MAX_INVESTMENT_PER_PROJECT < MAX_DEPOSIT,
+            "MAX_INVESTMENT_PER_PROJECT ({MAX_INVESTMENT_PER_PROJECT}) must be < \
+             MAX_DEPOSIT ({MAX_DEPOSIT}); see cap-relationship comment in lib.rs"
+        );
+    }
+
+    /// MAX_INVESTMENT_PER_PROJECT must be positive so the investment logic
+    /// can never divide by zero or treat every project as uncapped.
+    #[test]
+    fn max_investment_per_project_is_positive() {
+        assert!(
+            MAX_INVESTMENT_PER_PROJECT > 0,
+            "MAX_INVESTMENT_PER_PROJECT must be > 0"
+        );
+    }
+
+    /// Documents the minimum number of active projects required to fully deploy
+    /// a vault that holds MAX_DEPOSIT USDC under the current per-project cap.
+    /// This is an informational assertion — it passes as long as the computed
+    /// value is a positive integer, confirming the caps are consistent.
+    #[test]
+    fn minimum_projects_to_deploy_max_deposit_is_positive() {
+        // Integer ceiling: ceil(MAX_DEPOSIT / MAX_INVESTMENT_PER_PROJECT)
+        let min_projects =
+            (MAX_DEPOSIT + MAX_INVESTMENT_PER_PROJECT - 1) / MAX_INVESTMENT_PER_PROJECT;
+        assert!(
+            min_projects > 0,
+            "computed minimum project count must be positive; \
+             MAX_DEPOSIT={MAX_DEPOSIT}, MAX_INVESTMENT_PER_PROJECT={MAX_INVESTMENT_PER_PROJECT}"
+        );
+        // Print for documentation purposes (visible with `cargo test -- --nocapture`)
+        std::eprintln!(
+            "[cap_invariants] To deploy MAX_DEPOSIT ({MAX_DEPOSIT}) at \
+             MAX_INVESTMENT_PER_PROJECT ({MAX_INVESTMENT_PER_PROJECT}) per project, \
+             the registry needs at least {min_projects} active projects."
+        );
+    }
+// ── Issue #905: shared HealthStatus — new invariant fields ───────────────────
+
+/// health_check reports reserve_shortfall when USDC balance < insurance reserve.
+#[test]
+fn test_health_check_reserve_shortfall() {
+    let s = setup();
+
+    // Write an insurance-fund balance larger than what the vault holds.
+    s.env.as_contract(&s.vault_address, || {
+        s.env
+            .storage()
+            .persistent()
+            .set(&crate::types::VaultKey::InsuranceFund, &999_999_999_999i128);
+    });
+
+    let status = s.vault_client.health_check();
+    assert!(status.reserve_shortfall, "expected reserve_shortfall to be true when insurance_fund > liquid_usdc");
+}
+
+/// health_check reports expected_returns_cached = true when the cache key exists.
+#[test]
+fn test_health_check_expected_returns_cached() {
+    let s = setup();
+
+    // Write a dummy cached value.
+    s.env.as_contract(&s.vault_address, || {
+        s.env
+            .storage()
+            .instance()
+            .set(&crate::types::VaultKey::CachedExpectedReturns, &42i128);
+    });
+
+    let status = s.vault_client.health_check();
+    assert!(status.expected_returns_cached, "expected expected_returns_cached to be true when cache entry exists");
+}
+
+/// health_check reports registry_configured = true for a normally initialised vault.
+#[test]
+fn test_health_check_registry_configured() {
+    let s = setup();
+    let status = s.vault_client.health_check();
+    assert!(status.registry_configured, "expected registry_configured to be true after vault initialization");
+}
+
+/// health_check reports reserve_shortfall = false when vault has sufficient USDC.
+#[test]
+fn test_health_check_no_shortfall_when_sufficient_usdc() {
+    let s = setup();
+    // Fresh vault has zero insurance reserve and zero balance — no shortfall.
+    let status = s.vault_client.health_check();
+    assert!(!status.reserve_shortfall, "expected no reserve_shortfall on a fresh vault");
 }

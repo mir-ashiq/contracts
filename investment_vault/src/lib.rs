@@ -92,12 +92,66 @@ const MAX_SCORE: u32 = 100;
 /// bites once accumulated supply across many deposits approaches the cap.
 const MAX_HBS_SUPPLY: i128 = 10_000_000_000 * 10_000_000; // 10 billion shares
 const MAX_MULTISIG_SIGNERS: u32 = 10;
+/// Maximum number of projects iterated by `compact_storage`.
+/// The function loops over 1..=total_projects(), so this cap keeps CPU and
+/// ledger-read budgets predictable regardless of registry size.
+const MAX_COMPACT_STORAGE_PROJECTS: u32 = 100;
 const STATE_VERSION: u32 = 1;
 
 /// Default per-project investment cap: 5 million USDC (7 decimals) (#32).
 /// Prevents over-concentration of vault funds in a single project.
 /// Overridable per-deployment via `set_max_investment_per_project`.
 const MAX_INVESTMENT_PER_PROJECT: i128 = 5_000_000 * 10_000_000;
+
+/// # Relationship between `MAX_DEPOSIT`, `MAX_HBS_SUPPLY`, and
+/// # `MAX_INVESTMENT_PER_PROJECT` (#886)
+///
+/// These three caps are independent knobs that together define the vault's
+/// capacity model. This block records the intended invariants so a future
+/// change to any one value can be validated against the others:
+///
+/// ## 1. Share-supply headroom (`MAX_HBS_SUPPLY > MAX_DEPOSIT`)
+///
+/// A single deposit mints at most ≈ MAX_DEPOSIT new shares (1-to-1 at vault
+/// inception, potentially less as the share price rises). MAX_HBS_SUPPLY is
+/// intentionally set 10× higher (10 bn vs 1 bn) so the per-depositor cap is
+/// never the binding constraint in practice; only cumulative vault growth
+/// across many depositors can hit the supply ceiling.
+///
+/// Invariant: `MAX_HBS_SUPPLY > MAX_DEPOSIT`
+/// Verified by the `cap_invariants` test module.
+///
+/// ## 2. Overflow safety (`MAX_DEPOSIT * MAX_SCORE` fits in i128)
+///
+/// Several code paths multiply a USDC amount by a score or bps value.
+/// The worst-case product at the deposit ceiling is:
+///   MAX_DEPOSIT (1e16) × MAX_SCORE (100) = 1e18
+/// i128::MAX ≈ 1.7 × 10^38, so there is roughly 20 orders of magnitude of
+/// headroom before any single-step multiplication on a capped deposit can
+/// overflow, even after accounting for YIELD_SCALE (1e18) multiplications in
+/// `claim_yield`.
+///
+/// Invariant: `MAX_DEPOSIT.checked_mul(MAX_SCORE as i128).is_some()`
+/// Verified by the `cap_invariants` test module.
+///
+/// ## 3. Deployment capacity (`MAX_INVESTMENT_PER_PROJECT` vs `MAX_DEPOSIT`)
+///
+/// MAX_INVESTMENT_PER_PROJECT (5 M USDC) is intentionally ~200× smaller than
+/// MAX_DEPOSIT (1 bn USDC). This is by design: a single large depositor should
+/// not be able to direct the entire vault into one project, so the per-project
+/// cap is a diversification constraint, not a throughput limit.
+///
+/// For the vault to be able to deploy all deposited funds, the number of active
+/// projects must satisfy:
+///   active_projects × MAX_INVESTMENT_PER_PROJECT ≥ total_vault_assets
+///
+/// At maximum vault utilisation (all depositors hit MAX_DEPOSIT with many
+/// depositors), the registry must therefore list enough projects.  This is an
+/// operational constraint on registry growth, not an overflow risk.
+///
+/// Invariant: `MAX_INVESTMENT_PER_PROJECT < MAX_DEPOSIT`
+/// Invariant: `MAX_INVESTMENT_PER_PROJECT > 0`
+/// Verified by the `cap_invariants` test module.
 
 /// Minimum deposit lock duration in seconds (#33).
 /// Depositors cannot withdraw within this window after their last deposit.
@@ -146,9 +200,44 @@ pub trait WormholeCore {
     fn publish_message(env: Env, consistency_level: u32, payload: Bytes) -> u64;
 }
 
-/// Interface for flash loan receiver contracts.
+/// Interface that a borrower contract must implement to receive a flash loan.
+///
+/// When a flash loan is initiated via the vault's `flash_loan` entry point, the
+/// vault transfers `amount` tokens to the receiver, then immediately invokes
+/// `flash_loan_callback` on it.  The receiver is expected to use the borrowed
+/// funds within that same transaction and return them together with the fee
+/// before the callback returns.
+///
+/// # Callback contract
+///
+/// 1. The vault calls `flash_loan_callback` with the borrowed `amount`, the
+///    `fee` that must be repaid on top, and the opaque `data` blob that the
+///    original caller supplied to `flash_loan`.
+/// 2. Inside the callback the receiver **must** approve and transfer
+///    `amount + fee` tokens back to `vault` before returning.
+/// 3. Return `true` to signal successful repayment.  Return `false` (or allow
+///    the call to trap/panic) to signal failure — the vault will treat a `false`
+///    return as an error and revert the entire transaction, so no tokens are
+///    lost.
+///
+/// # Arguments
+///
+/// * `initiator` – the address that originally called `flash_loan`; useful for
+///   access-control checks inside the receiver.
+/// * `vault`     – the vault contract address; the receiver must send
+///   `amount + fee` back to this address.
+/// * `amount`    – the number of tokens borrowed (excluding the fee).
+/// * `fee`       – the fee charged by the vault; the total repayment is
+///   `amount + fee`.
+/// * `data`      – arbitrary caller-supplied bytes forwarded unchanged from the
+///   original `flash_loan` call; can be used to pass context to the receiver.
 #[soroban_sdk::contractclient(name = "FlashLoanReceiverClient")]
 pub trait FlashLoanReceiver {
+    /// Execute the receiver's logic with the borrowed funds and repay the loan.
+    ///
+    /// Returns `true` on success (repayment transferred).  Any return value
+    /// other than `true`, or a panic/trap, causes the vault to abort the
+    /// flash-loan transaction.
     fn flash_loan_callback(
         env: Env,
         initiator: Address,
@@ -709,11 +798,38 @@ impl InvestmentVault {
             .instance()
             .get::<_, Address>(&VaultKey::EmergencyAdmin)
             .is_some();
+
+        // Check for reserve shortfall: raw USDC balance < insurance-fund reserve.
+        let raw_liquid = liquid_usdc(&env);
+        let insurance_reserve: i128 = env
+            .storage()
+            .persistent()
+            .get(&VaultKey::InsuranceFund)
+            .unwrap_or(0);
+        let reserve_shortfall = raw_liquid < insurance_reserve;
+
+        // True when a stale CachedExpectedReturns entry exists.
+        let expected_returns_cached: bool = env
+            .storage()
+            .instance()
+            .has(&VaultKey::CachedExpectedReturns);
+
+        // True when a registry address has been configured.
+        let registry_configured: bool = env
+            .storage()
+            .instance()
+            .has(&VaultKey::Registry);
+
         HealthStatus {
             state_version: read_state_version(&env),
             is_paused,
-            utilization_bps: Self::get_utilization_bps(env.clone()),
             has_emergency_admin,
+            utilization_bps: Self::get_utilization_bps(env.clone()),
+            reserve_shortfall,
+            expected_returns_cached,
+            registry_configured,
+            // Registry-specific field — not applicable to the vault.
+            total_projects: 0,
         }
     }
 
@@ -905,7 +1021,11 @@ impl InvestmentVault {
             liquid -= entry.usdc_owed;
             total_paid += entry.usdc_owed;
             idx += 1;
-            let liabilities = queued_liabilities(&env) - entry.usdc_owed;
+            let current_liabilities = queued_liabilities(&env);
+            if current_liabilities < entry.usdc_owed {
+                panic_with_error!(&env, VaultError::LiabilitiesUnderflow);
+            }
+            let liabilities = current_liabilities - entry.usdc_owed;
             set_queued_liabilities(&env, liabilities);
 
             soroban_sdk::token::TokenClient::new(&env, &usdc_sac).transfer(
@@ -1412,6 +1532,12 @@ impl InvestmentVault {
             .persistent()
             .set(&VaultKey::ProjectSettled(project_id), &true);
 
+        // Invalidate the cached expected-returns so the next call recomputes
+        // from the updated TotalInvestments (settlement writes off impairment).
+        env.storage()
+            .persistent()
+            .remove(&VaultKey::CachedExpectedReturns);
+
         let repaid = read_i128(&env, &VaultKey::ProjectRepaid(project_id));
         events::project_settled(&env, project_id, repaid + impairment, repaid, impairment);
     }
@@ -1667,6 +1793,15 @@ impl InvestmentVault {
         if amount <= 0 {
             panic_with_error!(&env, VaultError::AmountNotPositive);
         }
+        // #1102 — per-transaction bridge mint cap (0 means uncapped).
+        let cap: i128 = env
+            .storage()
+            .instance()
+            .get(&VaultKey::MaxBridgeMintAmount)
+            .unwrap_or(0);
+        if cap > 0 && amount > cap {
+            panic_with_error!(&env, VaultError::BridgeMintExceedsLimit);
+        }
         if Base::total_supply(&env) + amount > MAX_HBS_SUPPLY {
             panic_with_error!(&env, VaultError::MaxSupplyExceeded);
         }
@@ -1685,6 +1820,33 @@ impl InvestmentVault {
         }
         Base::burn(&env, &from, amount);
         events::bridge_burn(&env, &from, amount);
+    }
+
+    /// Set the per-transaction HBS mint cap for bridge operations (owner-only) (#1102).
+    ///
+    /// Pass 0 to remove the cap. Any positive value limits each `bridge_mint`
+    /// call to at most `amount` HBS shares; a compromised bridge contract can
+    /// then mint no more than this amount per transaction.
+    #[only_owner]
+    pub fn set_max_bridge_mint_amount(env: Env, amount: i128) {
+        require_not_paused(&env);
+        require_current_state(&env);
+        if amount < 0 {
+            panic_with_error!(&env, VaultError::AmountNotPositive);
+        }
+        env.storage()
+            .instance()
+            .set(&VaultKey::MaxBridgeMintAmount, &amount);
+        events::max_bridge_mint_amount_set(&env, amount);
+    }
+
+    /// Return the current per-transaction bridge mint cap (0 = no limit) (#1102).
+    pub fn max_bridge_mint_amount(env: Env) -> i128 {
+        require_current_state(&env);
+        env.storage()
+            .instance()
+            .get(&VaultKey::MaxBridgeMintAmount)
+            .unwrap_or(0)
     }
 
     // ── Wormhole bridge ────────────────────────────────────────────────────────
@@ -3351,6 +3513,9 @@ impl InvestmentVault {
         let registry = registry_interface::Client::new(&env, &registry_addr);
         let total = registry.total_projects();
 
+        if total > MAX_COMPACT_STORAGE_PROJECTS {
+            panic_with_error!(&env, VaultError::CompactStorageLimitExceeded);
+        }
         let mut removed: u32 = 0;
         for id in 1..=total {
             let key = VaultKey::ProjectInvestment(id);
